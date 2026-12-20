@@ -1,4 +1,3 @@
-# File: dataquest-backend/main.py
 import os
 import psutil
 import time
@@ -11,7 +10,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pymongo import MongoClient
 from pydantic import BaseModel
-import pyodbc
+
+try:
+    import pyodbc
+    PYODBC_AVAILABLE = True
+except Exception:
+    pyodbc = None
+    PYODBC_AVAILABLE = False
 
 app = FastAPI(title="DataQuest API")
 
@@ -47,12 +52,11 @@ mongo_collection = mongo_db["CityData"]
 # --- SQL Server Connection ---
 SQL_CONN_STR = os.getenv("SQL_CONN_STR")
 
-
 def get_sql_connection():
-    # Cloud SQL (Azure SQL etc.) when SQL_CONN_STR env var is provided
+    if not PYODBC_AVAILABLE:
+        raise RuntimeError("SQL Server driver (pyodbc/ODBC) is not installed in this cloud environment. SQL Server features run on local SQLEXPRESS.")
     if SQL_CONN_STR:
         return pyodbc.connect(SQL_CONN_STR)
-    # Local SQL Server Express fallback on your PC
     return pyodbc.connect(
         r'DRIVER={ODBC Driver 17 for SQL Server};'
         r'SERVER=localhost\SQLEXPRESS;'
