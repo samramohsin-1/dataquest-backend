@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 citydata.json
 .env
+upload_atlas.py
