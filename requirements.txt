@@ -1,0 +1,6 @@
+fastapi
+uvicorn[standard]
+pymongo
+pyodbc
+pydantic
+psutil
