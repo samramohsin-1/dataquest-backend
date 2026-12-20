@@ -1,10 +1,12 @@
+# File: dataquest-backend/main.py
 import os
-import psutil
-import time
 import io
 import csv
 import json
+import time
 from datetime import datetime
+
+import psutil
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -30,21 +32,9 @@ app.add_middleware(
 )
 
 # --- MongoDB Connection ---
-# On your PC: uses local MongoDB if MONGO_URI env var is not set
-# On Render: set MONGO_URI environment variable to your MongoDB Atlas string
-DEFAULT_LOCAL_MONGO = "mongodb://localhost:27017/"
-DEFAULT_ATLAS_MONGO = (
-    "mongodb+srv://samramohsin04_db_user:3k1c1pkfIDANIHf8"
-    "@cluster0.2pzhtmo.mongodb.net/?retryWrites=true&w=majority"
-)
-
-MONGO_URI = os.getenv("MONGO_URI", DEFAULT_LOCAL_MONGO)
-
-# If running in cloud (Render sets RENDER env var) and no MONGO_URI given,
-# fall back to the Atlas placeholder above.
-if os.getenv("RENDER") and MONGO_URI == DEFAULT_LOCAL_MONGO:
-    MONGO_URI = DEFAULT_ATLAS_MONGO
-
+# Local PC: defaults to localhost
+# Railway: set MONGO_URI environment variable to your MongoDB Atlas string
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
 mongo_client = MongoClient(MONGO_URI)
 mongo_db = mongo_client["DataQuestDB"]
 mongo_collection = mongo_db["CityData"]
@@ -52,9 +42,13 @@ mongo_collection = mongo_db["CityData"]
 # --- SQL Server Connection ---
 SQL_CONN_STR = os.getenv("SQL_CONN_STR")
 
+
 def get_sql_connection():
     if not PYODBC_AVAILABLE:
-        raise RuntimeError("SQL Server driver (pyodbc/ODBC) is not installed in this cloud environment. SQL Server features run on local SQLEXPRESS.")
+        raise RuntimeError(
+            "SQL Server driver (pyodbc/ODBC) is not installed in this cloud environment. "
+            "SQL Server features run on local SQLEXPRESS."
+        )
     if SQL_CONN_STR:
         return pyodbc.connect(SQL_CONN_STR)
     return pyodbc.connect(
@@ -91,11 +85,23 @@ def health():
     return {"status": "ok", "service": "DataQuest Backend"}
 
 
+@app.get("/debug-env")
+def debug_env():
+    uri = os.environ.get("MONGO_URI", "")
+    return {
+        "MONGO_URI_set": bool(uri),
+        "MONGO_URI_start": uri[:40] if uri else "MISSING",
+    }
+
+
 @app.get("/api/stats")
 def get_stats():
     # 1. MongoDB count + latency
     start_mongo = time.perf_counter()
-    mongo_count = mongo_collection.count_documents({})
+    try:
+        mongo_count = mongo_collection.count_documents({})
+    except Exception:
+        mongo_count = 0
     mongo_latency = round((time.perf_counter() - start_mongo) * 1000, 2)
 
     # 2. SQL Server count + latency
@@ -106,11 +112,18 @@ def get_stats():
         cursor.execute("SELECT COUNT(*) FROM dbo.CityData")
         sql_count = cursor.fetchone()[0]
         conn.close()
-    except Exception as e:
+    except Exception:
         sql_count = 0
     sql_latency = round((time.perf_counter() - start_sql) * 1000, 2)
 
-    # 3. System stats
+    # 3. Real index count from MongoDB
+    try:
+        idx_names = list(mongo_collection.index_information().keys())
+        active_indexes = max(0, len(idx_names) - 1)  # exclude _id_
+    except Exception:
+        active_indexes = 2
+
+    # 4. System stats
     cpu = psutil.cpu_percent(interval=None)
     ram = psutil.virtual_memory().percent
 
@@ -120,7 +133,7 @@ def get_stats():
         "mongoRecords": mongo_count,
         "sqlLatency": sql_latency,
         "mongoLatency": mongo_latency,
-        "activeIndexes": 2,
+        "activeIndexes": active_indexes,
         "cpuUsage": cpu,
         "ramUsage": ram,
     }
@@ -263,13 +276,16 @@ def benchmark_index():
 
 @app.post("/api/records")
 def create_record(record: NewRecord):
+    data = record.model_dump() if hasattr(record, "model_dump") else record.dict()
+    timestamp = datetime.now()
+
+    # Try SQL Server insert; fallback to MongoDB-only if unavailable (cloud)
+    new_id = None
     try:
-        # Insert into SQL Server
         conn = get_sql_connection()
         cursor = conn.cursor()
         cursor.execute("SELECT ISNULL(MAX(id), 0) + 1 FROM dbo.CityData")
         new_id = cursor.fetchone()[0]
-        timestamp = datetime.now()
 
         insert_sql = """
             INSERT INTO dbo.CityData
@@ -280,25 +296,30 @@ def create_record(record: NewRecord):
             insert_sql,
             (
                 new_id,
-                record.cityName,
-                record.category,
-                record.activityName,
-                record.rating,
-                record.latitude,
-                record.longitude,
+                data["cityName"],
+                data["category"],
+                data["activityName"],
+                data["rating"],
+                data["latitude"],
+                data["longitude"],
                 timestamp,
             ),
         )
         conn.commit()
         conn.close()
+    except Exception:
+        # Cloud fallback: derive ID from MongoDB
+        last = mongo_collection.find_one(sort=[("id", -1)])
+        new_id = (last.get("id", 0) if last else 0) + 1
 
-        # Insert into MongoDB
-        mongo_doc = record.dict()
+    # Insert into MongoDB
+    try:
+        mongo_doc = dict(data)
         mongo_doc["id"] = new_id
         mongo_doc["timestamp"] = timestamp.isoformat()
         mongo_doc["location"] = {
             "type": "Point",
-            "coordinates": [record.longitude, record.latitude],
+            "coordinates": [data["longitude"], data["latitude"]],
         }
         mongo_collection.insert_one(mongo_doc)
 
@@ -313,13 +334,17 @@ def create_record(record: NewRecord):
 
 @app.delete("/api/records/{record_id}")
 def delete_record(record_id: int):
+    # Try SQL delete; ignore if unavailable on cloud
     try:
         conn = get_sql_connection()
         cursor = conn.cursor()
         cursor.execute("DELETE FROM dbo.CityData WHERE id = ?", (record_id,))
         conn.commit()
         conn.close()
+    except Exception:
+        pass
 
+    try:
         mongo_collection.delete_one({"id": record_id})
         return {"status": "success", "message": "Record deleted successfully"}
     except Exception as e:
